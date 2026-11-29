@@ -48,6 +48,8 @@ SL_MODES = [
     ((True, "steps", 2, 1), "🪜 מדרגה כל 2 TP", "TP2→כניסה, TP4→TP2, TP6→TP4… (יותר מקום לנשום)"),
     ((True, "tp1", 1, 1), "מיד ל-TP1", "TP1 נתפס → הסטופ של השאר ל-TP1"),
     ((True, "entry", 1, 1), "לכניסה", "TP1 נתפס → הסטופ של השאר לכניסה ונשאר שם"),
+    ((True, "pnl_be", 1, 1), "💰 BE לפי רווח מ-TP2",
+     "TP1→כלום (נושם). TP2→סטופ שבו כל הסולם על 0. TP3→TP2, TP4→TP3…"),
 ]
 
 
@@ -435,6 +437,9 @@ def list_accounts():
 def after_tp1_text(p):
     if not p["be_after_tp1"]:
         return "ה-SL לא זז"
+    if p["be_to"] == "pnl_be":
+        return ("BE לפי רווח מ-TP2 - ב-TP1 ה-SL לא זז (העסקה נושמת), ב-TP2 ה-SL של כולן עובר לנקודה שבה כל הסולם "
+                f"נסגר על 0 (הרווח מה-TP-ים מכסה, כולל מרווח), ואז כל TP מדרגה: TP3 → TP2, TP4 → TP3…")
     if p["be_to"] == "steps" and p["step_every"] == 1 and p["step_start"] == 2:
         return (f"מדרגות מ-TP2 - ב-TP1 ה-SL לא זז, TP2 → כניסה +{p['be_offset']:g}$, ואז כל TP ה-SL של כולן "
                 f"(כולל ה-Runner) עולה מדרגה: TP3 → TP2, TP4 → TP3…")
@@ -514,6 +519,10 @@ GUIDE = [
 
 **מיד ל-TP1** - TP1 נתפס → SL של השאר **4003** מיד.
 **לכניסה** - TP1 נתפס → SL של השאר **4000.5** ונשאר שם.
+
+**💰 BE לפי רווח מ-TP2** - ב-TP1 לא זזים (נותנים לריטסט), ב-TP2 הסטופ עובר לנקודה שבה **כל הסולם נסגר על 0**: \
+הרווח של TP1+TP2 (3$+6$) פחות מרווח מכסה את ההפסד של 3 העסקאות שנשארו → SL **3997.5** (קצת מתחת לכניסה - עוד מקום לנשום, \
+ובכל זאת בלי הפסד). אחר כך מדרגות: 4009 → SL **4006** · 4012 → SL **4009**…
 
 **מה לבחור?** "מדרגה בכל TP" הכי שקט: אחרי TP1 כבר אין סיכון, אבל עסקאות שנוגעות ב-TP1, חוזרות לכניסה ורק אז רצות - נסגרות. \
 "כניסה ב-TP2, ואז מדרגה בכל TP" נותן לנשום עד TP2 ואז צמוד: פחות עסקאות מרוויחות (בין TP1 ל-TP2 הסטופ עוד מקורי), \
@@ -838,7 +847,7 @@ class NewsModal(discord.ui.Modal):
         self.size = discord.ui.TextInput(label="עסקאות לרמה / SL $ / החלקה $", default=f"{n['trades']} / {n['sl']:g} / {n['slip']:g}",
                                          max_length=20)
         self.risk = discord.ui.TextInput(label="סיכון מקסימלי - % מהיתרה", default=f"{n['risk_pct']:g}", max_length=5)
-        self.side = discord.ui.TextInput(label="כיוון / סטופ אחרי TP 1-7 / Runner", placeholder="שניהם|קנייה|מכירה / 4 / כן",
+        self.side = discord.ui.TextInput(label="כיוון / סטופ אחרי TP 1-8 / Runner", placeholder="שניהם|קנייה|מכירה / 4 / כן",
                                          default=f"{n['sides']} / {n['sl_mode']} / {'כן' if n['runner'] else 'לא'}", max_length=30)
         for item in (self.when, self.levels, self.size, self.risk, self.side):
             self.add_item(item)
@@ -863,7 +872,7 @@ class NewsModal(discord.ui.Modal):
         except (ValueError, IndexError):
             await interaction.response.send_message(
                 "ערכים לא תקינים. דוגמה: שעה `15:30 / 2` · רמות `10:1.5, 15:3` · `10 / 10 / 2` · סיכון `50` · `שניהם / 4 / כן` "
-                "(עסקאות 2-30, סיכון 1-100%, סטופ אחרי TP 1-7 כמו בתפריט 🔒)", ephemeral=True)
+                "(עסקאות 2-30, סיכון 1-100%, סטופ אחרי TP 1-8 כמו בתפריט 🔒)", ephemeral=True)
             return
         self.block.params.update(new)
         self.block.bot.settings.save()

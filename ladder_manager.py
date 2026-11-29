@@ -24,6 +24,8 @@ Ladder Manager - שירות שרץ מחוץ ל-TradeLocker (Mac / Hetzner) ומ�
             step_every=2: TP2 -> כניסה + be_offset, TP4 -> TP2, TP6 -> TP4 ...
             step_every=1, step_start=2: TP1 -> כלום, TP2 -> כניסה + be_offset, TP3 -> TP2, TP4 -> TP3 ...
             אחרי ה-TP האחרון ה-Runner ממשיך לעלות במדרגות לפי המחיר (כל tp_step נוסף).
+   "pnl_be": BE לפי רווח מ-TP2 - TP1 -> כלום (העסקה נושמת); TP2 -> SL שבו כל הסולם נסגר על 0:
+            כניסה − (רווח שנלקח ב-TP-ים − pnl_be_cost × כל הכמות) ÷ הכמות שנשארה; TP3 -> TP2, TP4 -> TP3 ...
    קבוצה שומרת את הגדרות ה-SL שהיא נפתחה איתן (GROUP_KEYS) - שינוי / טעינת תבנית חלים על העסקאות הבאות.
    המחיר הנוכחי מגיע מה-PnL של העסקאות ב-stream (כל ~2 שניות); ב-polling שלב 2 רק כש-TP2 נתפס.
 
@@ -73,6 +75,8 @@ PARAMS = dict(
     sync_sl_delete=True,        # מחיקת SL מאחת -> נמחק מכולן (False = מחזירים לה את ה-SL של הקבוצה)
     be_after_tp1=False,         # אחרי TP1 - SL של השאר זז (לאן: be_to)
     be_to="two_step",           # "two_step" = כניסה ואז TP1 | "tp1" = SL למחיר TP1 | "entry" = SL לכניסה + be_offset | "steps" = מדרגות
+                                # | "pnl_be" = TP2 -> SL שבו הסולם כולו על 0 (כולל ה-TP-ים), ואז מדרגות
+    pnl_be_cost=0.3,            # pnl_be: עלות מרווח לאונקיה שנכללת ב-0 ($ במחיר)
     step_every=1,               # steps: כל כמה TP-ים ה-SL עולה מדרגה (1 = כל TP, 2 = כל שני TP-ים)
     step_start=1,               # steps כל TP: באיזה TP הסטופ זז לכניסה (2 = כלום ב-TP1, TP2 -> כניסה, TP3 -> TP2 ...)
     be_offset=0.0,              # SL לכניסה: כמה מעבר לכניסה (0.3 = נועל 0.3$ רווח לאונקיה)
@@ -906,37 +910,65 @@ class LadderManager:
         sign = 1 if g["side"] == "buy" else -1
         step = g["step"] if "step" in g else self.p["tp_step"]
         tp1 = g["tp1"] if "tp1" in g and g["tp1"] else self._round(g["entry"] + sign * step)
-        every = max(1, int(self._c(g, "step_every")))
+        pnl_be = self._c(g, "be_to") == "pnl_be"
+        every = 1 if pnl_be else max(1, int(self._c(g, "step_every")))
         reached = self._tp_hits(g, members)
         if "best" in g:
             # past the last TP only the runner is left: the price says how many levels it went
             # (floor, not int: a price between entry and TP1 is level 0, not 1)
             reached = max(reached, math.floor((g["best"] - tp1) * sign / step + 1e-9) + 1)
         level = reached // every * every
-        start = max(every, int(self._c(g, "step_start")) if every == 1 else every)
+        start = 2 if pnl_be else max(every, int(self._c(g, "step_start")) if every == 1 else every)
         done = g["step_level"] if "step_level" in g else 0
         if level < start or level <= done:
             return clear
         g["step_level"] = level
         j = 0 if level == start else level - every
-        sl = self._round(g["entry"] + sign * self._c(g, "be_offset")) if j == 0 else self._round(tp1 + sign * step * (j - 1))
+        if j == 0 and pnl_be:
+            sl = self._pnl_be_sl(g, members)
+        else:
+            sl = self._round(g["entry"] + sign * self._c(g, "be_offset")) if j == 0 else self._round(tp1 + sign * step * (j - 1))
         if g["target_sl"] is not None and (sl - g["target_sl"]) * sign <= 0:
             return clear
         if "runner_sl" in g:
             del g["runner_sl"]          # in steps the runner climbs with the rest
         g["target_sl"] = sl
         g["clear_sl"] = False
-        self._broadcast(self._t("step_up"), [f"TP{level} → {self._t('sl')}: {sl}" + (" (BE)" if j == 0 else f" (TP{j})")])
+        self._broadcast(self._t("step_up"), [f"TP{level} → {self._t('sl')}: {sl}"
+                                             + ((" (BE לפי רווח - הסולם כולו על 0)" if pnl_be else " (BE)") if j == 0 else f" (TP{j})")])
         return False
+
+    def _pnl_be_sl(self, g, members):
+        """be_to="pnl_be": the SL where the whole ladder ends at 0 - the TPs already taken pay for the loss of the
+        trades still open (and pnl_be_cost per oz of everything opened, the spread): entry - (banked - cost) / open."""
+        sign = 1 if g["side"] == "buy" else -1
+        ids = [m["id"] for m in members]
+        closed = self.feed.tp_closed if self.feed else {}
+        qty_of = g["qty_of"] if "qty_of" in g else {}
+        banked = 0.0
+        for pid, tp in g["tp_of"].items():
+            if pid in ids or pid not in qty_of:
+                continue
+            if pid in closed or ("best" in g and (g["best"] - tp) * sign >= -self.p["tp_hit_slack"]):
+                banked += (tp - g["entry"]) * sign * qty_of[pid]
+        open_qty = sum(m["qty"] for m in members if m["qty"])
+        if open_qty <= 0:
+            return self._round(g["entry"] + sign * self._c(g, "be_offset"))
+        cost = self.p["pnl_be_cost"] * sum(qty_of.values())
+        return self._round(g["entry"] - sign * (banked - cost) / open_qty)
 
     def _track(self, g, members):
         """Remember each member's TP and the best price the group has seen, so a trade that left can be told apart:
         closed at its TP, or by hand / by its SL."""
         if "tp_of" not in g:
             g["tp_of"] = {}
+        if "qty_of" not in g:
+            g["qty_of"] = {}
         for m in members:
             if m["tp"] is not None:
                 g["tp_of"][m["id"]] = m["tp"]
+            if m["qty"]:
+                g["qty_of"][m["id"]] = m["qty"]
         sign = 1 if g["side"] == "buy" else -1
         for m in members:
             if m["mark"] is not None and ("best" not in g or (m["mark"] - g["best"]) * sign > 0):
@@ -978,7 +1010,7 @@ class LadderManager:
     def _move_after_tp1(self, g, members, clear):
         """SL of the rest after TP1 (see be_to). Returns the group's clear flag."""
         be_to = self._c(g, "be_to")
-        if be_to == "steps":
+        if be_to in ("steps", "pnl_be"):
             return self._move_steps(g, members, clear)
         stage = g["be_stage"] if "be_stage" in g else (2 if "be_done" in g and g["be_done"] else 0)
         hits = self._tp_hits(g, members)
