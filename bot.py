@@ -20,6 +20,7 @@ import os
 import sys
 import threading
 import time
+from collections import deque
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -27,6 +28,7 @@ import discord
 import requests
 
 import ladder_manager as lm
+from uk_reader import UKReader
 
 log = logging.getLogger("ladder.bot")
 
@@ -235,7 +237,8 @@ class Settings:
         # ladders: [{id, account, panel_message, params}]; limits: account -> max lots of a whole ladder (per account)
         # templates: name -> settings (TEMPLATE_KEYS), shared by all the ladders
         self.data = {"guide_message": 0, "header_message": 0, "ladders": [], "limits": {}, "templates": {},
-                     "news": {"account": "", "message": 0, "params": dict(NEWS_DEFAULTS)}}
+                     "news": {"account": "", "message": 0, "params": dict(NEWS_DEFAULTS)},
+                     "uk": {"account": "", "message": 0, "params": dict(UK_DEFAULTS)}}
         if os.path.exists(SETTINGS_FILE):
             with open(SETTINGS_FILE) as f:
                 loaded = json.load(f)
@@ -248,6 +251,9 @@ class Settings:
             news = self.data["news"]["params"]
             for key, value in NEWS_DEFAULTS.items():        # settings added after the block was first saved
                 news.setdefault(key, value)
+            uk = self.data.setdefault("uk", {"account": "", "message": 0, "params": {}})["params"]
+            for key, value in UK_DEFAULTS.items():
+                uk.setdefault(key, value)
             if news["levels"] == "10:1.5, 15:3" and news["trades"] == 10:   # the first defaults, never changed by hand
                 news.update(levels=NEWS_DEFAULTS["levels"], trades=NEWS_DEFAULTS["trades"])
                 self.save()
@@ -1056,6 +1062,240 @@ def news_embed(bot):
     return discord.Embed(title="📰 חדשות", description="\n".join(lines), color=0xf1c40f)
 
 
+# ======================================================================
+# 📡 UK block: copy the UK channel's signals (uk_reader.py) into a ladder on one account
+# ======================================================================
+# defaults = the "UK סבלנות" backtest: 5 trades, TP every 3$, SL 11$ until his full message gives his own, nothing at
+# TP1, entry at TP2, then a step every TP, runner (UK 08/2025-10/2026: +2.3$/oz a signal, win 80%; 15/10-07/12/2026 live
+# pull: +4.3, every week positive; a 2-minute delay keeps ~70% of it, so entries later than max_delay are skipped)
+UK_DEFAULTS = dict(enabled=False, copies=5, lot=0.01, sl=11.0, tp_step=3.0, risk_pct=10.0, max_open=3,
+                   max_delay=120, max_gap=15.0, sl_mode=4, runner=True)
+
+
+def uk_cfg(u):
+    (on, to, every, start), _, _ = SL_MODES[int(u["sl_mode"]) - 1]
+    return dict(be_after_tp1=on, be_to=to, step_every=every, step_start=start, be_offset=0.5, lock_tp1_at=0.5,
+                runner_keep_be=False)
+
+
+def uk_spec(u, sig):
+    return dict(side=sig["side"], his_px=sig.get("px"), lot=float(u["lot"]), copies=int(u["copies"]),
+                sl=float(sig.get("dist") or u["sl"]), tp_step=float(u["tp_step"]),
+                runner=bool(u["runner"]), risk_pct=float(u["risk_pct"]), max_gap=float(u["max_gap"]),
+                max_open=int(u["max_open"]), cfg=uk_cfg(u), sig=str(sig.get("id", "")))
+
+
+class UKModal(discord.ui.Modal):
+    def __init__(self, block):
+        super().__init__(title="הגדרות UK")
+        self.block = block
+        u = block.params
+        self.size = discord.ui.TextInput(label="עסקאות / לוט לכל עסקה", default=f"{u['copies']} / {u['lot']:g}", max_length=20)
+        self.sltp = discord.ui.TextInput(label="סטופ $ (עד ההודעה המלאה שלו) / TP כל $", default=f"{u['sl']:g} / {u['tp_step']:g}",
+                                         max_length=20)
+        self.risk = discord.ui.TextInput(label="סיכון מקסימלי % מהיתרה / סולמות פתוחים מקס׳",
+                                         default=f"{u['risk_pct']:g} / {u['max_open']}", max_length=20)
+        self.guard = discord.ui.TextInput(label="עיכוב מקסימלי שניות / פער מקסימלי $ מהמחיר שלו",
+                                          default=f"{u['max_delay']:g} / {u['max_gap']:g}", max_length=20)
+        self.mode = discord.ui.TextInput(label="סטופ אחרי TP 1-8 (כמו 🔒) / Runner", default=f"{u['sl_mode']} / {'כן' if u['runner'] else 'לא'}",
+                                         max_length=20)
+        for item in (self.size, self.sltp, self.risk, self.guard, self.mode):
+            self.add_item(item)
+
+    async def on_submit(self, interaction):
+        try:
+            a = [x.strip() for x in self.size.value.split("/")]
+            b = [x.strip() for x in self.sltp.value.split("/")]
+            c = [x.strip() for x in self.risk.value.split("/")]
+            d = [x.strip() for x in self.guard.value.split("/")]
+            e = [x.strip() for x in self.mode.value.split("/")]
+            new = dict(self.block.params, copies=int(a[0]), lot=float(a[1]), sl=float(b[0]), tp_step=float(b[1]),
+                       risk_pct=float(c[0]), max_open=int(c[1]), max_delay=float(d[0]), max_gap=float(d[1]),
+                       sl_mode=int(e[0]), runner=e[1] in ("כן", "yes", "1"))
+            if not 2 <= new["copies"] <= 10 or not 0.01 <= new["lot"] <= 5 or not 3 <= new["sl"] <= 40 \
+                    or not 0.5 <= new["tp_step"] <= 20 or not 0 <= new["risk_pct"] <= 100 or not 1 <= new["max_open"] <= 10 \
+                    or not 10 <= new["max_delay"] <= 900 or not 1 <= new["max_gap"] <= 100 or not 1 <= new["sl_mode"] <= len(SL_MODES):
+                raise ValueError
+        except (ValueError, IndexError):
+            await interaction.response.send_message(
+                "ערכים לא תקינים. דוגמה: `5 / 0.01` · `11 / 3` · `10 / 3` · `120 / 15` · `4 / כן` "
+                "(עסקאות 2-10, סטופ 3-40$, סיכון 0-100% (0 = בלי), עיכוב 10-900 שנ׳, סטופ אחרי TP 1-8)", ephemeral=True)
+            return
+        self.block.params.update(new)
+        self.block.bot.settings.save()
+        await interaction.response.send_message("✅ הגדרות UK נשמרו (חלות על האיתות הבא)", ephemeral=True, delete_after=10)
+        await self.block.bot.render_uk()
+
+
+class UKAccountSelect(discord.ui.Select):
+    def __init__(self, block):
+        engines = [e for e in block.bot.engines if e.account]
+        notes = account_notes()
+        note = lambda acc: f" ⚠️ {notes[split_key(acc)[1]]}" if split_key(acc)[1] in notes else ""
+        options = [discord.SelectOption(label=f"{account_label(e.account)} · {e.name}{note(e.account)}"[:100], value=e.account,
+                                        default=e.account == block.data["account"]) for e in engines][:25]
+        if not options:
+            options = [discord.SelectOption(label="אין משכפל עם חשבון - בחר חשבון במשכפל קודם", value="none")]
+        super().__init__(placeholder="על איזה חשבון להעתיק את UK", options=options, custom_id="uk:account", row=1)
+        self.block = block
+
+    async def callback(self, interaction):
+        acc = self.values[0]
+        if acc == "none":
+            await interaction.response.defer()
+            return
+        if split_key(acc)[0] == "live" and self.block.params["enabled"]:
+            await interaction.response.send_message(f"⚠️ **{account_label(acc)} - כסף אמיתי.** להעתיק את UK לחשבון הזה?",
+                                                    view=ConfirmUK(self.block, acc), ephemeral=True)
+            return
+        self.block.data["account"] = acc
+        self.block.bot.settings.save()
+        self.block.last = f"📡 UK על {account_label(acc)}"
+        await interaction.response.send_message(f"📡 UK על {account_label(acc)}", ephemeral=True, delete_after=10)
+        await self.block.bot.render_uk()
+
+
+class ConfirmUK(discord.ui.View):
+    """Live money: switching the UK copy on / to a live account asks first."""
+    def __init__(self, block, account):
+        super().__init__(timeout=120)
+        self.block = block
+        self.account = account
+
+    @discord.ui.button(label="כן, להעתיק", emoji="📡", style=discord.ButtonStyle.danger)
+    async def yes(self, interaction, button):
+        self.block.data["account"] = self.account
+        self.block.params["enabled"] = True
+        self.block.bot.settings.save()
+        self.block.last = f"🟢 UK מועתק ל-{account_label(self.account)}"
+        await interaction.response.edit_message(content=f"🟢 UK מועתק ל-{account_label(self.account)}", view=None)
+        await self.block.bot.render_uk()
+
+    @discord.ui.button(label="ביטול", style=discord.ButtonStyle.secondary)
+    async def no(self, interaction, button):
+        await interaction.response.edit_message(content="בוטל.", view=None)
+
+
+class ConfirmUKTest(discord.ui.View):
+    def __init__(self, block, side):
+        super().__init__(timeout=120)
+        self.block = block
+        self.side = side
+
+    @discord.ui.button(label="כן, לפתוח בדיקה", emoji="🧪", style=discord.ButtonStyle.primary)
+    async def yes(self, interaction, button):
+        await interaction.response.edit_message(content="🧪 פותח…", view=None)
+        sig = dict(id=f"test{int(time.time())}", at=datetime.now(ZoneInfo("UTC")), side=self.side, px=None, sl=None,
+                   dist=None, test=True)
+        rec = await self.block.bot.uk_signal(sig)
+        await interaction.edit_original_response(content=f"🧪 {rec['status']}")
+
+    @discord.ui.button(label="ביטול", style=discord.ButtonStyle.secondary)
+    async def no(self, interaction, button):
+        await interaction.response.edit_message(content="בוטל.", view=None)
+
+
+class UKBlock(discord.ui.View):
+    """📡 the UK block: account, on/off, settings, a demo test."""
+
+    def __init__(self, bot):
+        super().__init__(timeout=None)
+        self.bot = bot
+        self.add_item(UKAccountSelect(self))
+
+    @property
+    def data(self):
+        return self.bot.settings.data["uk"]
+
+    @property
+    def params(self):
+        return self.data["params"]
+
+    @property
+    def last(self):
+        return self.bot.uk_last
+
+    @last.setter
+    def last(self, text):
+        self.bot.uk_last = f"{text} · {time.strftime('%H:%M:%S')}"
+
+    async def interaction_check(self, interaction):
+        if interaction.user.id != ALLOWED_USER_ID:
+            await interaction.response.send_message("אין לך הרשאה ללוח הזה.", ephemeral=True)
+            return False
+        return True
+
+    @discord.ui.button(label="הפעל", emoji="🟢", style=discord.ButtonStyle.success, custom_id="uk:on", row=0)
+    async def on(self, interaction, button):
+        acc = self.data["account"]
+        if not acc:
+            await interaction.response.send_message("קודם בחר חשבון בתפריט של UK.", ephemeral=True, delete_after=15)
+            return
+        if split_key(acc)[0] == "live":
+            await interaction.response.send_message(f"⚠️ **{account_label(acc)} - כסף אמיתי.** להתחיל להעתיק את UK?",
+                                                    view=ConfirmUK(self, acc), ephemeral=True)
+            return
+        self.params["enabled"] = True
+        self.bot.settings.save()
+        self.last = f"🟢 UK מועתק ל-{account_label(acc)}"
+        await interaction.response.send_message(f"🟢 UK מועתק ל-{account_label(acc)}", ephemeral=True, delete_after=10)
+        await self.bot.render_uk()
+
+    @discord.ui.button(label="כבה", emoji="🔴", style=discord.ButtonStyle.danger, custom_id="uk:off", row=0)
+    async def off(self, interaction, button):
+        self.params["enabled"] = False
+        self.bot.settings.save()
+        self.last = "🔴 UK כבוי (סולמות פתוחים ממשיכים להיות מנוהלים)"
+        await interaction.response.send_message("🔴 UK כבוי - איתותים חדשים לא ייפתחו. סולמות שכבר פתוחים ממשיכים כרגיל.",
+                                                ephemeral=True, delete_after=10)
+        await self.bot.render_uk()
+
+    @discord.ui.button(label="הגדרות", emoji="⚙️", style=discord.ButtonStyle.secondary, custom_id="uk:settings", row=0)
+    async def settings_button(self, interaction, button):
+        await interaction.response.send_modal(UKModal(self))
+
+    @discord.ui.button(label="בדיקה בדמו", emoji="🧪", style=discord.ButtonStyle.secondary, custom_id="uk:test", row=0)
+    async def test(self, interaction, button):
+        acc = self.data["account"]
+        if not acc or split_key(acc)[0] == "live":
+            await interaction.response.send_message("בדיקה רק על חשבון דמו - בחר דמו בתפריט.", ephemeral=True, delete_after=15)
+            return
+        u = self.params
+        await interaction.response.send_message(
+            f"🧪 לפתוח עכשיו סולם **קנייה** בדיקה על {account_label(acc)}, כמו איתות של UK? "
+            f"({u['copies']} × {u['lot']:g}, TP כל {u['tp_step']:g}$, סטופ {u['sl']:g}$). נסגר רק בסטופ/TP או ידנית.",
+            view=ConfirmUKTest(self, "buy"), ephemeral=True)
+
+
+def uk_embed(bot):
+    data = bot.settings.data["uk"]
+    u, acc = data["params"], data["account"]
+    engine = next((e for e in bot.engines if e.account and e.account == acc), None)
+    mode = SL_MODES[int(u["sl_mode"]) - 1][1]
+    groups = [g for g in engine.open_groups() if g.get("uk")] if engine else []
+    lines = [
+        f"**חשבון:** {account_label(acc) if acc else '— בחר בתפריט'}" + (f" ({engine.name})" if engine else ""),
+        f"**מצב:** {'🟢 מעתיק כל איתות' if u['enabled'] and acc else '🔴 כבוי'}",
+        f"**כל איתות:** {u['copies']} עסקאות × {u['lot']:g} · TP כל {u['tp_step']:g}$ · Runner {'כן' if u['runner'] else 'לא'} · "
+        f"סטופ אחרי TP: {mode}",
+        f"**סטופ:** {u['sl']:g}$ מהכניסה, ואז הסטופ שלו כשההודעה המלאה מגיעה (~דקה אחרי)",
+        f"**הגנות:** סיכון עד {u['risk_pct']:g}% מהיתרה לסולם · רק עד {u['max_delay']:g} שנ׳ מהאיתות · "
+        f"פער עד {u['max_gap']:g}$ מהמחיר שלו · עד {u['max_open']} סולמות פתוחים",
+        f"**טלגרם:** {bot.uk_status}",
+    ]
+    if groups:
+        lines += ["", f"**סולמות UK פתוחים ({len(groups)}):**"]
+        lines += [f"• {'קנייה' if g['side'] == 'buy' else 'מכירה'} @{g['entry']} · {g['members']} עסקאות · SL {g['sl']}"
+                  for g in groups[:5]]
+    if bot.uk_history:
+        lines += ["", "**איתותים אחרונים:**"]
+        lines += [f"• {r['when']} {'קנייה' if r['side'] == 'buy' else 'מכירה'} {r['px'] or ''} → {r['status']}"
+                  for r in list(bot.uk_history)[:6]]
+    if bot.uk_last:
+        lines += ["", f"**עדכון אחרון:** {bot.uk_last}"]
+    return discord.Embed(title="📡 העתקת UK", description="\n".join(lines)[:4000], color=0x9b59b6)
+
+
 class Panel(discord.ui.View):
     def __init__(self, bot, engine):
         super().__init__(timeout=None)
@@ -1231,6 +1471,10 @@ class LadderBot(discord.Client):
         self.accounts = []
         self.panel_lock = asyncio.Lock()
         self.news_last = ""
+        self.uk_last = ""
+        self.uk_status = "לא מוגדר (אין TG_SESSION)" if not UKReader.configured() else "מתחבר…"
+        self.uk_history = deque(maxlen=10)      # the last signals and what was done with each (newest first)
+        self.uk_reader = None
 
     def taken_accounts(self, engine):
         return {e.account for e in self.engines if e is not engine and e.account}
@@ -1247,7 +1491,15 @@ class LadderBot(discord.Client):
         for engine in self.engines:
             self.add_view(Panel(self, engine))
         self.add_view(NewsBlock(self))
+        self.add_view(UKBlock(self))
         self.loop.create_task(self._refresher())
+        if UKReader.configured() and self.uk_reader is None:
+            loop = self.loop
+            self.uk_reader = UKReader(
+                on_open=lambda sig: asyncio.run_coroutine_threadsafe(self.uk_signal(sig), loop),
+                on_sl=lambda sig: asyncio.run_coroutine_threadsafe(self.uk_sl(sig), loop),
+                on_status=lambda text: setattr(self, "uk_status", text))
+            self.uk_reader.start()
 
     async def on_ready(self):
         log.info(f"discord ready as {self.user}")
@@ -1262,6 +1514,90 @@ class LadderBot(discord.Client):
         for engine in self.engines:
             await self.render_panel(engine)
         await self.render_news()
+        await self.render_uk()
+
+    async def render_uk(self):
+        async with self.panel_lock:
+            channel = await self._channel()
+            data = self.settings.data["uk"]
+            if data["message"]:
+                try:
+                    msg = await channel.fetch_message(data["message"])
+                    await msg.edit(embed=uk_embed(self), view=UKBlock(self))
+                    return
+                except discord.NotFound:
+                    pass
+            msg = await channel.send(embed=uk_embed(self), view=UKBlock(self))
+            data["message"] = msg.id
+            self.settings.save()
+
+    async def _drop_uk(self):
+        """Delete the UK block message so the next render_uk posts it last again."""
+        data = self.settings.data["uk"]
+        if data["message"]:
+            try:
+                await (await (await self._channel()).fetch_message(data["message"])).delete()
+            except discord.HTTPException:
+                pass
+            data["message"] = 0
+
+    # ---- UK signals (from the reader thread, run on the Discord loop) ----
+    def _uk_engine(self):
+        acc = self.settings.data["uk"]["account"]
+        return next((e for e in self.engines if e.account and e.account == acc), None)
+
+    async def uk_signal(self, sig):
+        """A UK entry: checks (on, fresh, account ready), then the account's ladder manager opens the ladder."""
+        u = self.settings.data["uk"]["params"]
+        rec = dict(id=sig["id"], side=sig["side"], px=sig.get("px"), tag=None, dist=sig.get("dist"),
+                   when=sig["at"].astimezone(IL).strftime("%d/%m %H:%M:%S"), status="…")
+        self.uk_history.appendleft(rec)
+        delay = (datetime.now(ZoneInfo("UTC")) - sig["at"]).total_seconds()
+        engine = self._uk_engine()
+        if not sig.get("test") and not u["enabled"]:
+            rec["status"] = "🔴 כבוי - לא נכנס"
+        elif delay > u["max_delay"]:
+            rec["status"] = f"⏭ דילגתי - הגיע באיחור של {delay:.0f} שנ׳ (מקסימום {u['max_delay']:g})"
+        elif engine is None or engine.manager is None or engine.manager.summary is None:
+            rec["status"] = "⚠️ החשבון לא מחובר - לא נכנס"
+        else:
+            try:
+                out = await asyncio.to_thread(engine.manager.request, "uk_open", uk_spec(u, sig), 60)
+                rec["tag"] = out["tag"]
+                rec["status"] = (f"✅ {out['count']}/{out['planned']} × {out['lot']:g} @ {out['entry']} · SL {out['sl']} · "
+                                 f"סיכון ~{out['risk']:,.0f}$" + (f" · ⚠️ {out['errors'][0][:80]}" if out["errors"] else ""))
+                if rec["dist"] and not sig.get("dist"):
+                    await self._uk_apply_sl(engine, rec)     # his full message came while the orders went out
+            except Exception as exc:
+                rec["status"] = f"⛔ לא נפתח: {str(exc)[:150]}"
+        self.uk_last = f"📡 {rec['status'][:120]} · {time.strftime('%H:%M:%S')}"
+        log.info(f"UK signal {sig} -> {rec['status']}")
+        try:
+            await self.render_uk()
+        except Exception as exc:
+            log.warning(f"uk render failed: {exc}")
+        return rec
+
+    async def uk_sl(self, sig):
+        rec = next((r for r in self.uk_history if r["id"] == sig["id"]), None)
+        if rec is None:
+            return
+        rec["dist"] = sig["dist"]
+        engine = self._uk_engine()
+        if rec["tag"] and engine and engine.manager:
+            await self._uk_apply_sl(engine, rec)
+            try:
+                await self.render_uk()
+            except Exception as exc:
+                log.warning(f"uk render failed: {exc}")
+
+    async def _uk_apply_sl(self, engine, rec):
+        try:
+            new = await asyncio.to_thread(engine.manager.request, "uk_sl", {"tag": rec["tag"], "dist": rec["dist"]}, 60)
+            if new is not None:
+                rec["status"] += f" → SL שלו {new}"
+        except Exception as exc:
+            log.warning(f"uk sl failed: {exc}")
 
     async def render_news(self):
         async with self.panel_lock:
@@ -1298,8 +1634,15 @@ class LadderBot(discord.Client):
                         await (await channel.fetch_message(mid)).delete()
                     except discord.HTTPException:
                         pass
+            uk_mid = self.settings.data["uk"]["message"]
+            if uk_mid:
+                try:
+                    await (await channel.fetch_message(uk_mid)).delete()
+                except discord.HTTPException:
+                    pass
             self.settings.data["header_message"] = 0
             self.settings.data["news"]["message"] = 0
+            self.settings.data["uk"]["message"] = 0
             for ladder in ladders:
                 ladder["panel_message"] = 0
             msg = await channel.send(embeds=guide_embeds())
@@ -1318,6 +1661,13 @@ class LadderBot(discord.Client):
                 except discord.NotFound:
                     pass
             # the header goes on top: repost the panels under it
+            uk = self.settings.data["uk"]
+            if uk["message"]:
+                try:
+                    await (await channel.fetch_message(uk["message"])).delete()
+                except discord.HTTPException:
+                    pass
+                uk["message"] = 0
             news = self.settings.data["news"]
             if news["message"]:
                 try:
@@ -1382,6 +1732,8 @@ class LadderBot(discord.Client):
                 pass
             data["message"] = 0
         await self.render_news()
+        await self._drop_uk()
+        await self.render_uk()
 
     async def delete_ladder(self, engine):
         await asyncio.to_thread(engine.stop_engine)
@@ -1417,6 +1769,14 @@ class LadderBot(discord.Client):
                     await self.render_news()
                 except Exception as exc:
                     log.warning(f"news refresh failed: {exc}")
+            key = json.dumps([[g for e in self.engines for g in e.open_groups() if g.get("uk")], self.uk_last,
+                              self.uk_status, list(self.uk_history)], default=str)
+            if key != last.get("uk"):
+                last["uk"] = key
+                try:
+                    await self.render_uk()
+                except Exception as exc:
+                    log.warning(f"uk refresh failed: {exc}")
             key = json.dumps([e.status_line() for e in self.engines])
             if key != last.get("header"):
                 last["header"] = key

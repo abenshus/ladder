@@ -120,6 +120,8 @@ TRANSLATIONS = {
         "news_expired": "⌛ <b>פקודות חדשות לא נתפסו - בוטלו</b>",
         "news_cancel": "🗑 <b>פקודות חדשות בוטלו</b>",
         "news_slip": "📉 <b>פקודת חדשות נתפסה רחוק מהמחיר שלה</b>",
+        "uk_open": "📡 <b>UK - נפתח סולם</b>",
+        "uk_sl": "📡 <b>UK - הסטופ עודכן לסטופ שלו</b>",
         "cmd_off": "🔴 <b>כובה מהמסחר</b>",
         "cmd_on": "🟢 <b>הופעל מהמסחר</b>",
         "cmd_same": "כבר היה במצב הזה",
@@ -150,6 +152,8 @@ TRANSLATIONS = {
         "news_expired": "⌛ <b>News orders not filled - cancelled</b>",
         "news_cancel": "🗑 <b>News orders cancelled</b>",
         "news_slip": "📉 <b>News order filled far from its price</b>",
+        "uk_open": "📡 <b>UK - ladder opened</b>",
+        "uk_sl": "📡 <b>UK - stop set to his stop</b>",
         "cmd_off": "🔴 <b>Turned off from the terminal</b>",
         "cmd_on": "🟢 <b>Turned on from the terminal</b>",
         "cmd_same": "was already so",
@@ -1130,6 +1134,8 @@ class LadderManager:
             members = [p for p in positions.values()
                        if p["strategy"] == tag or p["id"] == g["parent"]]
             if not members:
+                if "born" in g and g["max_members"] == 0 and now - g["born"] < 30:
+                    continue        # orders just sent (UK): the positions are not in the stream yet
                 del self.state["groups"][tag]
                 for pid in list(self.sl_pending):
                     if pid not in positions:
@@ -1342,6 +1348,85 @@ class LadderManager:
         self._broadcast(self._t("news_cancel"), [f"{count}"])
         return count
 
+
+    # ==================================================================
+    # UK channel: a signal from the Telegram reader (bot.py) opens a ladder here
+    # ==================================================================
+    def _uk_open(self, spec):
+        """Open a ladder for a UK signal: `copies` market trades of `lot`, TP every tp_step from the entry (last one a
+        runner when asked), SL `sl` $ away, the group's SL mode from spec["cfg"]. Fewer trades when the whole ladder
+        would risk more than risk_pct of the balance at the SL (+ risk_slip); refused under 2 trades.
+        spec: side buy/sell, his_px, lot, copies, sl, tp_step, runner, risk_pct, max_gap, max_open, cfg, sig."""
+        side = spec["side"]
+        sign = 1 if side == "buy" else -1
+        open_uk = sum(1 for g in self.state["groups"].values() if "uk" in g and g["kind"] == "open")
+        if open_uk >= spec.get("max_open", 3):
+            raise RuntimeError(f"כבר {open_uk} סולמות UK פתוחים בחשבון (מקסימום {spec.get('max_open', 3)})")
+        ask, bid = self.api.get_latest_asking_price(self.instr_id), self.api.get_latest_bid_price(self.instr_id)
+        entry = self._round(ask if side == "buy" else bid)
+        if spec.get("his_px") and spec.get("max_gap") and abs(entry - spec["his_px"]) > spec["max_gap"]:
+            raise RuntimeError(f"המחיר כאן {entry} רחוק מהמחיר שלו {spec['his_px']:g} ביותר מ-{spec['max_gap']:g}$")
+        lot, count = spec["lot"], int(spec["copies"])
+        loss = (spec["sl"] + self.p["risk_slip"]) * 100          # $ per lot at the SL
+        balance = self._balance()
+        if spec["risk_pct"]:
+            if not balance:
+                raise RuntimeError("היתרה לא ידועה - לא פותח")
+            fit = int(balance * spec["risk_pct"] / 100 / loss / lot + 1e-9)
+            if fit < count:
+                count = fit
+        if count < 2:
+            need = 2 * lot * loss / spec["risk_pct"] * 100 if spec["risk_pct"] else 0
+            raise RuntimeError(f"הסיכון {spec['risk_pct']:g}% לא מספיק לשתי עסקאות של {lot} (צריך יתרה של ~{need:,.0f}$)")
+        tps = [self._round(entry + sign * spec["tp_step"] * (k + 1)) for k in range(count)]
+        if spec["runner"]:
+            tps[-1] = None
+        sl = self._round(entry - sign * spec["sl"])
+        tag = f"{self.p['strategy_tag']}-U{int(time.time() * 1000) % 100000000}"
+        futures = [self.pool.submit(self._retry_429, self._market, side, lot, tp, sl, tag) for tp in tps]
+        ids, errors = [], []
+        for f in futures:
+            try:
+                oid = f.result()
+                if oid:
+                    ids.append(str(oid))
+            except Exception as exc:
+                errors.append(str(exc)[:200])
+        if not ids:
+            raise RuntimeError(errors[0] if errors else "לא נפתחה אף עסקה")
+        self.state["groups"][tag] = {
+            "kind": "open", "side": side, "entry": entry, "parent": None,
+            "target_sl": sl if self.p["sync_sl"] else None, "seen_sl": {}, "max_members": 0, "be_stage": 0,
+            "tp1": tps[0], "step": spec["tp_step"], "cfg": dict({k: self.p[k] for k in GROUP_KEYS}, **spec["cfg"]),
+            "uk": spec.get("sig", ""), "uk_sl0": sl, "born": time.time(),
+        }
+        self._save_state()
+        risk = len(ids) * lot * loss
+        self._broadcast(self._t("uk_open"), [
+            f"{self._t('side')}: {side} · {len(ids)}/{count} × {lot} @ {entry} (אצלו {spec.get('his_px') or '—'})",
+            f"{self._t('tps')}: {', '.join(str(x) if x else 'Runner' for x in tps)}",
+            f"{self._t('sl')}: {sl} ({spec['sl']:g}$) · סיכון ~{risk:,.0f}$" + (f" ({risk / balance * 100:.1f}% מהיתרה)" if balance else ""),
+        ])
+        if errors:
+            self._broadcast(self._t("error"), errors[:1])
+        return dict(tag=tag, entry=entry, count=len(ids), planned=count, lot=lot, sl=sl, tps=tps, risk=risk,
+                    balance=balance, errors=errors)
+
+    def _uk_sl(self, spec):
+        """His full message came with his SL: the ladder's SL goes to the same distance from our entry - only while it
+        is still the original one (no step yet, not moved by hand). spec: tag, dist. Returns the new SL or None."""
+        g = self.state["groups"].get(spec["tag"])
+        if not g or g.get("manual_sl") or g["target_sl"] is None or not self._same(g["target_sl"], g.get("uk_sl0")):
+            return None
+        sign = 1 if g["side"] == "buy" else -1
+        new = self._round(g["entry"] - sign * spec["dist"])
+        if self._same(new, g["target_sl"]):
+            return new
+        g["target_sl"] = g["uk_sl0"] = new
+        self._save_state()
+        self._broadcast(self._t("uk_sl"), [f"{self._t('sl')}: {new} ({spec['dist']:g}$ מהכניסה)"])
+        return new
+
     # ==================================================================
     # Main loop
     # ==================================================================
@@ -1350,8 +1435,8 @@ class LadderManager:
             reqs, self.requests = self.requests, []
         for req in reqs:
             try:
-                req["result"] = {"plan": self.news_plan, "launch": self._news_launch,
-                                 "cancel": self._news_cancel}[req["kind"]](req["spec"])
+                req["result"] = {"plan": self.news_plan, "launch": self._news_launch, "cancel": self._news_cancel,
+                                 "uk_open": self._uk_open, "uk_sl": self._uk_sl}[req["kind"]](req["spec"])
             except Exception as exc:
                 req["error"] = str(exc)[:300]
             req["done"].set()
@@ -1402,7 +1487,7 @@ class LadderManager:
             "groups": [{"tag": tag, "side": g["side"], "entry": g["entry"], "sl": g["target_sl"],
                         "members": sum(1 for p in positions.values()
                                        if p["strategy"] == tag or ("parent" in g and p["id"] == g["parent"])),
-                        "kind": g["kind"], "news": "news" in g}
+                        "kind": g["kind"], "news": "news" in g, "uk": "uk" in g}
                        for tag, g in self.state["groups"].items()],
         }
 

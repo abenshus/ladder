@@ -19,6 +19,17 @@ Turns one manual TradeLocker trade into a ladder of trades with stepped take-pro
 - A ladder keeps the SL settings it opened with (`GROUP_KEYS`: SL mode, `be_offset`, `lock_tp1_at`, `runner_keep_be`; `tp_step` as before): changing them or loading a template applies to the next trades. A pending ladder remembers its TP1 (moves with the order), so a fill with slippage still steps from the real TP1.
 - 📰 News block (last message in #ladder, `settings.json` → `news`): pick an account that a ladder runs on, ⚙️ news time (Israel) / minutes to cancel, levels `distance:TP step` (default `10:1.5`: one level 10$ away, up to 20 trades - a second level 15$ away did worse than the same ounces at 10$), trades per level / SL / slippage, max risk % of the balance, side (both / buy / sell), SL mode 1-7, runner. 🔍 preview and 🚀 launch read the balance, free margin and leverage from TradeLocker: trades per level and lot are sized so that the worst case (on every side one whole level fills and stops out, SL + slippage) stays within the risk, and one level fits 80% of the free margin. Launch places stop orders at price ± distance, each level a pending ladder group (own TPs, SL, the news SL mode in the group's `cfg`) run by that account's ladder manager; whatever has not filled by news time + minutes is cancelled (`expire_at`). 🗑 cancels all unfilled news orders. Orders go in parallel with retries on 429 (about 10 s per 12 orders) - launch a few minutes before the release. Protections (after 10/11 15:30, when the orders went out during the spike): with a news time set, launch is refused less than 30 s before it and no order is sent in the last 5 s; a level the market already passed is left out (a stop there fills at once, far away); a news stop that fills more than the slippage setting past its level counts its SL steps from the real fill (TP1 = fill + step, the TPs already passed don't count) and gets its SL at fill ± SL.
 - Templates (📋 in the panel, shared by all ladders, `settings.json` → `templates`): ➕ opens a window with the current settings as text, one `label: value` per line (trades, TP step, runner, runner at entry, auto SL, BE offset, TP1 lock, SL mode number from the list in the window); give it a name and save. Picking a template from the list loads all of it; ✏️ edit / 🗑 delete. The panel shows which template the settings match.
+- 📡 UK block (after the news block, `settings.json` → `uk`, `uk_reader.py`): copies the UK PRO TRADER Telegram signals
+  into a ladder on the chosen account (one that a ladder runs on). The reader (Telethon, a separate Telegram account:
+  `TG_API_ID TG_API_HASH TG_SESSION`, channel `UK_CHANNEL_ID`) enters on his short "GOLD SELL 4123" message - the full
+  one comes ~70 s later and a 2-minute delay costs about a third of the edge - with `copies` × `lot` market trades, TP
+  every `tp_step` (default the "UK סבלנות" ladder: 5 × 0.01, TP 3$, runner, nothing at TP1, entry at TP2, then a step
+  every TP) and SL `sl` (11$); when his full message comes, the SL moves to his distance (4-25$; his typos are ignored,
+  the short message's side and price win). Skipped: off, more than `max_delay` s after his message, price more than
+  `max_gap` $ from his, `max_open` UK ladders already open; fewer trades when the ladder would risk more than
+  `risk_pct` of the balance (under 2 = not opened). Live accounts ask first; 🧪 opens a test buy on a demo. The block
+  lists the last signals and what was done with each. Off by default. Never run the same Telegram session on the Mac
+  and the server together (Telegram drops it).
 - Pending limit/stop orders are laddered too; moving or cancelling yours moves or cancels the copies.
 - Trades of other bots (any strategyId) are left alone. Copies are tagged `LAD-<parent position>`.
 
@@ -51,7 +62,7 @@ the server and this Mac together: stop the local copy before the server one star
 Dockerfile build, auto-deploy on push to `main`, volume `ladder-data` → `/data` (settings + per-account state).
 Env: `TL_ENV TL_LIVE_ENV TL_SERVER TL_EMAIL TL_PASSWORD TL_DEV_KEY LADDER_DISCORD_TOKEN CONTROL_CHANNEL_ID ALLOWED_USER_ID
 DISCORD_WEBHOOK DISCORD_WEBHOOK_ALERT ACCOUNT_NOTES`. Secrets are in the Keychain / Bitwarden (`tradelocker-*`,
-`ladder-discord-token`, `discord-webhook-ladder*`).
+`ladder-discord-token`, `discord-webhook-ladder*`, `tg-api-id` / `tg-api-hash` / `tg-session` for the UK block).
 
 Accounts: demo ones by id ("590661"), live ones as "live:<id>" (same login on rba-live; switching to live always asks first).
-Demo 595458 is a MetaCopier master (2026-11-15): copied 1:1 to Atrade and by balance ratio to Colmex live — everything laddered there is real money. Test on demo 590661 (its copiers are off; check the #copier panel before testing).
+Since 2026-12-02 the MetaCopier master is demo 596144 (EightCapDemo → Atrade + Colmex live): everything opened there is real money. Demos 595458 and 590661 are not copied (check the #copier panel before testing).
