@@ -93,6 +93,7 @@ PARAMS = dict(
     manual_tags="",             # strategyId נוספים שנחשבים ידני, מופרדים בפסיק (בדיקות: key-undefined = API בלי strategy)
     tp_hit_slack=0.3,           # עסקה שנעלמה נחשבת TP אם המחיר הכי טוב שנראה הגיע עד כדי כך ל-TP שלה (המחיר נדגם כל ~2 שניות)
     sl_retry_seconds=4.0,       # אם ה-SL לא התעדכן אחרי X שניות - מנסים שוב / דרך אחרת
+    trail_step=0.3,             # סטופ נגרר: ה-SL של כל הסולם זז רק כשהוא מתקדם לפחות כך ($ במחיר; פחות PATCH-ים)
     cmd_off_price=2000.0,       # Buy Limit בדיוק במחיר הזה (מהמסחר) = כיבוי; השירות מוחק את ההזמנה (0 = בלי)
     cmd_on_price=1000.0,        # Buy Limit במחיר 1ABC = הדלקה; A = סטופ אוטומטי $, B = עסקאות (1 = 10), C.xx = מרווח TP $;
                                 # 0 = בלי שינוי (1000 = רק להדליק). למשל 1572 = SL 5$, 7 עסקאות, TP כל 2$; 1571.5 = TP כל 1.5$
@@ -112,6 +113,8 @@ TRANSLATIONS = {
         "single": "↪️ <b>אין מרווח לעותקים - העסקה נשארת כמו שפתחת (בלי TP/SL של הסולם)</b>",
         "over_risk": "⚠️ <b>העסקה שלך לבד כבר מעל הסיכון המקסימלי - לא נפתחו עותקים</b>",
         "sl_cleared": "🚫 <b>סטופ נמחק מכל העסקאות</b>",
+        "trail_on": "🪢 <b>סטופ נגרר - עובר לכל הסולם (הלאדר גורר את כולן)</b>",
+        "trail_no_price": "⚠️ <b>סטופ נגרר: אין מחיר חי - הסטופ של הסולם נשאר במקום</b>",
         "be": "🔒 <b>TP1 נתפס - סטופ הוזז</b>",
         "lock_tp1": "🔐 <b>המחיר המשיך - סטופ ל-TP1</b>",
         "step_up": "🪜 <b>מדרגה - סטופ עלה</b>",
@@ -144,6 +147,8 @@ TRANSLATIONS = {
         "single": "↪️ <b>No margin for copies - the trade stays as you opened it (no ladder TP/SL)</b>",
         "over_risk": "⚠️ <b>Your trade alone is over the max risk - no copies opened</b>",
         "sl_cleared": "🚫 <b>Stop removed from all trades</b>",
+        "trail_on": "🪢 <b>Trailing stop - applied to the whole ladder (the ladder trails all of them)</b>",
+        "trail_no_price": "⚠️ <b>Trailing stop: no live price - the ladder's stop stays put</b>",
         "be": "🔒 <b>TP1 hit - stop moved</b>",
         "lock_tp1": "🔐 <b>Price ran on - stop to TP1</b>",
         "step_up": "🪜 <b>Step - stop moved up</b>",
@@ -1050,6 +1055,59 @@ class LadderManager:
         self._broadcast(self._t(header), lines)
         return False
 
+    def _trail_offset(self, m):
+        """The trail distance when the member's SL is a trailing stop, else None. TradeLocker keeps a trailing SL as a
+        STOP order whose price is the distance (verified on demo 2026-12-09: trail 5 -> price "5"), so an SL far
+        below any real gold price is a distance, not a level."""
+        sl = m["sl"]
+        return sl if sl is not None and 0 < sl < m["price"] * 0.5 else None
+
+    def _trail_marks(self, g, members):
+        """(best, current) for trailing: the most favourable live price of the group and its least favourable now."""
+        marks = [m["mark"] for m in members if m["mark"] is not None]
+        if not marks:
+            return None, None
+        if g["side"] == "buy":
+            return max(marks), min(marks)
+        return min(marks), max(marks)
+
+    def _start_trail(self, g, members, offset):
+        sign = 1 if g["side"] == "buy" else -1
+        g["trail"] = offset
+        g["trail_sent"] = g["trail_sent"] if "trail_sent" in g else []
+        g["manual_sl"] = True           # the automatic steps would fight the trail
+        g.pop("runner_sl", None)        # the runner trails with the rest
+        g["clear_sl"] = False
+        best, _ = self._trail_marks(g, members)
+        if best is None:
+            self._broadcast(self._t("trail_no_price"), [f"{self._t('sl')}: {g['target_sl']}"])
+            return
+        g["trail_best"] = best
+        level = self._round(best - sign * offset)
+        if g["target_sl"] is None or (level - g["target_sl"]) * sign > 0:
+            g["target_sl"] = level      # never looser than the stop the ladder already had
+            g["trail_sent"].append(level)
+        self._broadcast(self._t("trail_on"), [f"↔ {offset:g}$ · {self._t('sl')}: {g['target_sl']}",
+                                              f"{self._t('count')}: {len(members)}"])
+
+    def _move_trail(self, g, members):
+        """Trailing: the SL of all of them follows the best price at the user's distance, only forward, in steps of
+        trail_step (each change is a PATCH per trade), never past the current price."""
+        best, now_price = self._trail_marks(g, members)
+        if best is None:
+            return
+        sign = 1 if g["side"] == "buy" else -1
+        if "trail_best" not in g or (best - g["trail_best"]) * sign > 0:
+            g["trail_best"] = best
+        level = self._round(g["trail_best"] - sign * g["trail"])
+        if (now_price - level) * sign <= 0.05:
+            return                      # the price is already at the level: the stop already there does the job
+        if g["target_sl"] is not None and (level - g["target_sl"]) * sign < self.p["trail_step"]:
+            return
+        g["target_sl"] = level
+        g["trail_sent"] = (g["trail_sent"] + [level])[-30:]
+        log.info(f"trail {g['side']} best {g['trail_best']} -> SL {level}")
+
     def _want_sl(self, g, m):
         """The SL a member should have: the group's, except the runner after its SL was kept at entry."""
         if "runner_sl" in g and m["tp"] is None:
@@ -1149,7 +1207,7 @@ class LadderManager:
                 # taken over from an earlier run (restart, other machine): an SL set while nobody was managing the
                 # group counts as the user's - the most common one among the trades goes to all of them
                 del g["adopted"]
-                sls = [m["sl"] for m in members if m["sl"] is not None]
+                sls = [m["sl"] for m in members if m["sl"] is not None and self._trail_offset(m) is None]
                 if self.p["sync_sl"] and g["target_sl"] is None and sls:
                     g["target_sl"] = max(set(sls), key=sls.count)
                     self._broadcast(self._t("sl_sync"), [f"{self._t('sl')}: {g['target_sl']}",
@@ -1162,11 +1220,23 @@ class LadderManager:
                 be_click = False
                 for m in members:
                     prev = g["seen_sl"][m["id"]] if m["id"] in g["seen_sl"] else "unseen"
+                    offset = self._trail_offset(m) if not g.get("single") else None
+                    if offset is not None:
+                        # a trailing stop set in the terminal: the server shows its distance where the price should be
+                        # (STOP order price "5" = trail 5$). Copying that number as a price wiped the protection of the
+                        # rest (a sell's buy stop at 5 closes at once). The ladder trails all of them itself instead.
+                        if "trail" not in g or not self._same(g["trail"], offset):
+                            self._start_trail(g, members, offset)
+                        g["seen_sl"][m["id"]] = m["sl"]
+                        continue
                     if prev == "unseen" and m["id"] == g["parent"] and "sl_auto" in g and g["sl_auto"] \
                             and m["sl"] is not None and not self._same(m["sl"], g["target_sl"]):
                         # the user's own SL reached the server after the trade did (the ladder saw it without one
                         # and planned an auto SL): the user's SL wins and goes to all of them
                         changed_to = m["sl"]
+                    if "trail" in g and m["sl"] is not None and any(self._same(m["sl"], x) for x in g["trail_sent"]):
+                        g["seen_sl"][m["id"]] = m["sl"]     # a trailing level the ladder itself sent, arriving late
+                        continue
                     if prev != "unseen" and not self._same(prev, m["sl"]):
                         if m["sl"] is not None and (clear or not self._same(m["sl"], self._want_sl(g, m))):
                             changed_to = m["sl"]
@@ -1176,6 +1246,9 @@ class LadderManager:
                     g["seen_sl"][m["id"]] = m["sl"]
                 if "runner_sl" in g and (changed_to is not None or removed):
                     del g["runner_sl"]          # the user's own SL change goes to all of them, runner included
+                if "trail" in g and (changed_to is not None or removed):
+                    for key in ("trail", "trail_best", "trail_sent"):
+                        g.pop(key, None)        # a normal SL (or none) set by the user ends the trailing
                 if changed_to is not None and be_click and self._c(g, "be_offset"):
                     changed_to = self._be_click(g, members, changed_to)
                 if changed_to is not None:
@@ -1201,6 +1274,8 @@ class LadderManager:
 
             if self._c(g, "be_after_tp1") and g["max_members"] >= 2 and "manual_sl" not in g:
                 clear = self._move_after_tp1(g, members, clear)
+            if "trail" in g:
+                self._move_trail(g, members)
 
             if g["target_sl"] is not None or clear:
                 calls = []
