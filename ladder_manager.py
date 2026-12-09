@@ -93,6 +93,7 @@ PARAMS = dict(
     manual_tags="",             # strategyId נוספים שנחשבים ידני, מופרדים בפסיק (בדיקות: key-undefined = API בלי strategy)
     tp_hit_slack=0.3,           # עסקה שנעלמה נחשבת TP אם המחיר הכי טוב שנראה הגיע עד כדי כך ל-TP שלה (המחיר נדגם כל ~2 שניות)
     sl_retry_seconds=4.0,       # אם ה-SL לא התעדכן אחרי X שניות - מנסים שוב / דרך אחרת
+    sl_delete_grace=3.0,        # SL שנעלם נחשב "נמחק" (ונמחק מכולן) רק אם הוא לא חזר תוך X שניות (החלפה לנגרר מעלימה אותו לרגע)
     trail_step=0.3,             # סטופ נגרר: ה-SL של כל הסולם זז רק כשהוא מתקדם לפחות כך ($ במחיר; פחות PATCH-ים)
     cmd_off_price=2000.0,       # Buy Limit בדיוק במחיר הזה (מהמסחר) = כיבוי; השירות מוחק את ההזמנה (0 = בלי)
     cmd_on_price=1000.0,        # Buy Limit במחיר 1ABC = הדלקה; A = סטופ אוטומטי $, B = עסקאות (1 = 10), C.xx = מרווח TP $;
@@ -1218,6 +1219,7 @@ class LadderManager:
                 changed_to = None
                 removed = False
                 be_click = False
+                small_step = False
                 for m in members:
                     prev = g["seen_sl"][m["id"]] if m["id"] in g["seen_sl"] else "unseen"
                     offset = self._trail_offset(m) if not g.get("single") else None
@@ -1237,12 +1239,31 @@ class LadderManager:
                     if "trail" in g and m["sl"] is not None and any(self._same(m["sl"], x) for x in g["trail_sent"]):
                         g["seen_sl"][m["id"]] = m["sl"]     # a trailing level the ladder itself sent, arriving late
                         continue
+                    gone = g.setdefault("sl_gone", {})
+                    if m["sl"] is not None:
+                        gone.pop(m["id"], None)
                     if prev != "unseen" and not self._same(prev, m["sl"]):
                         if m["sl"] is not None and (clear or not self._same(m["sl"], self._want_sl(g, m))):
-                            changed_to = m["sl"]
-                            be_click = abs(m["sl"] - m["price"]) <= 0.02     # the terminal's break-even button
+                            sgn = 1 if g["side"] == "buy" else -1
+                            gain = (m["sl"] - g["target_sl"]) * sgn if g["target_sl"] is not None else None
+                            if gain is not None and 0 < gain < self.p["trail_step"] and not clear:
+                                # a trailing stop set in the terminal moves by cents: the others follow in
+                                # trail_step steps (each is a PATCH per trade), and this one is left to trail
+                                g["sl_src"] = m["id"]
+                            else:
+                                changed_to = m["sl"]
+                                small_step = gain is not None and 0 < gain < 2 and g.get("sl_src") == m["id"]
+                                g["sl_src"] = m["id"]
+                                be_click = abs(m["sl"] - m["price"]) <= 0.02     # the terminal's break-even button
                         elif m["sl"] is None and g["target_sl"] is not None and self.p["sync_sl_delete"]:
+                            # a deleted SL counts only after it stays gone for sl_delete_grace: switching a stop to
+                            # trailing in the terminal (2026-12-09, 596144) made it vanish for a moment, and the
+                            # ladder took that as "deleted" and removed the SL of all the others
+                            since = gone.setdefault(m["id"], now)
+                            if now - since < self.p["sl_delete_grace"]:
+                                continue        # seen_sl keeps the old SL, so this is looked at again next tick
                             removed = True
+                            gone.pop(m["id"], None)
                     g["seen_sl"][m["id"]] = m["sl"]
                 if "runner_sl" in g and (changed_to is not None or removed):
                     del g["runner_sl"]          # the user's own SL change goes to all of them, runner included
@@ -1261,8 +1282,11 @@ class LadderManager:
                         self._broadcast(self._t("manual_sl"), [f"{self._t('sl')}: {changed_to}"])
                     g["target_sl"] = changed_to
                     g["clear_sl"] = clear = False
-                    self._broadcast(self._t("sl_sync"), [f"{self._t('sl')}: {changed_to}",
-                                                         f"{self._t('count')}: {len(members)}"])
+                    if small_step:
+                        log.info(f"SL follows {g['sl_src']} (trailing?) -> {changed_to}")   # no Discord line per step
+                    else:
+                        self._broadcast(self._t("sl_sync"), [f"{self._t('sl')}: {changed_to}",
+                                                             f"{self._t('count')}: {len(members)}"])
                 elif removed:
                     g["target_sl"] = None
                     g["clear_sl"] = clear = True
@@ -1280,7 +1304,12 @@ class LadderManager:
             if g["target_sl"] is not None or clear:
                 calls = []
                 for m in members:
+                    if "sl_gone" in g and m["id"] in g["sl_gone"]:
+                        continue                # its SL just vanished: wait to see if the user deleted it
                     want = self._want_sl(g, m)
+                    if m["id"] == g.get("sl_src") and m["sl"] is not None and want is not None \
+                            and (m["sl"] - want) * (1 if g["side"] == "buy" else -1) > 0:
+                        continue                # the trade whose own (trailing) SL is ahead: never pull it back
                     if not self._same(m["sl"], want):
                         tp = g["target_tp"] if "target_tp" in g and m["tp"] is not None else None
                         calls.append(self.pool.submit(self._set_sl, m, want, now, tp))
