@@ -312,6 +312,10 @@ class StreamFeed:
             orders = {}
             for oid, o in self.orders.items():
                 otype = o["orderType"].lower()
+                if otype in ("trailing_stop", "trailingstop"):
+                    # a trailing SL set in the TradeLocker app: TRAILING_STOP with its current level in "price"
+                    # (moves with the market). Seen as "no SL" before, so the ladder deleted the others' SLs.
+                    otype = "stop"
                 price = num(o.get("price"))
                 stop_price = num(o.get("stopPrice")) or (price if otype == "stop" else 0.0)
                 orders[oid] = {
@@ -594,8 +598,9 @@ class LadderManager:
             if int(r["tradableInstrumentId"]) != self.instr_id:
                 continue
             orders[str(r["id"])] = {
-                "id": str(r["id"]), "side": r["side"], "qty": float(r["qty"]), "type": r["type"],
-                "price": float(r["price"]), "stop_price": float(r["stopPrice"]),
+                "id": str(r["id"]), "side": r["side"], "qty": float(r["qty"]),
+                "type": "stop" if r["type"] in ("trailingstop", "trailing_stop") else r["type"],
+                "price": float(r["price"] or 0), "stop_price": float(r["stopPrice"] or 0),
                 "position_id": str(int(r["positionId"])), "strategy": r["strategyId"],
                 "sl": float(r["stopLoss"]), "tp": float(r["takeProfit"]),
             }
