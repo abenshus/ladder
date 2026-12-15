@@ -503,7 +503,8 @@ GUIDE = [
 הנוכחיות כטקסט (שורה לכל הגדרה) - משנים, נותנים שם ושומרים. עסקאות שכבר פתוחות ממשיכות עם ההגדרות שהן נפתחו איתן.
 📰 **בלוק חדשות** (בסוף הערוץ) - בוחרים חשבון שרץ עליו משכפל, ⚙️ שעת החדשה והגדרות, 🔍 תצוגה מקדימה, 🚀 שגר. \
 הוא שם פקודות Stop לשני הכיוונים (ברירת מחדל 10$ מהמחיר, עד 20 עסקאות), כל אחת סולם עם TP-ים משלה, מחשב את הגודל לפי היתרה, \
-המינוף והסיכון שבחרת, ומבטל מה שלא נתפס 2 דקות אחרי החדשה.
+המינוף והסיכון שבחרת, ומבטל מה שלא נתפס 2 דקות אחרי החדשה. בתפריט **כיוון** אפשר לבחור קנייה בלבד או מכירה בלבד - \
+אז כל הסיכון הולך לכיוון שאתה מאמין בו (כל עסקה בערך כפולה).
 🎯 **Runner בכניסה** - במצבים "שני שלבים" ו"מיד ל-TP1": כשהשאר עוברות ל-TP1, ה-Runner נשאר בכניסה (סיכון 0, יותר מקום לרוץ). \
 במצבי המדרגות ה-Runner תמיד עולה יחד עם כולן."""),
     ("🔒 מצבי הסטופ אחרי TP - בדוגמה של קנייה ב-4000", 0x95a5a6, """\
@@ -908,6 +909,34 @@ class NewsAccountSelect(discord.ui.Select):
         await self.block.bot.render_news()
 
 
+NEWS_SIDE_OPTIONS = [("שניהם", "↕️", "שני הכיוונים - מה שנתפס ראשון רץ"),
+                     ("קנייה", "⬆️", "רק Buy Stop מעל המחיר - כל הסיכון לכיוון הזה"),
+                     ("מכירה", "⬇️", "רק Sell Stop מתחת למחיר - כל הסיכון לכיוון הזה")]
+
+
+class NewsSideSelect(discord.ui.Select):
+    """Quick direction pick for the news orders: both sides, or only the side you believe in (one side gets the whole
+    risk budget, so each trade is about twice the size of the both-sides plan)."""
+
+    def __init__(self, block):
+        cur = block.params["sides"]
+        options = [discord.SelectOption(label=f"כיוון: {name}" + ("" if name == "שניהם" else " בלבד"), value=name,
+                                        emoji=emoji, description=desc, default=name == cur)
+                   for name, emoji, desc in NEWS_SIDE_OPTIONS]
+        super().__init__(placeholder="כיוון הפקודות", options=options, custom_id="news:sides", row=2)
+        self.block = block
+
+    async def callback(self, interaction):
+        side = self.values[0]
+        self.block.params["sides"] = side
+        self.block.bot.settings.save()
+        self.block.last = f"כיוון: {side}"
+        await interaction.response.send_message(
+            f"📰 כיוון הפקודות: **{side}**" + ("" if side == "שניהם" else " בלבד - לחץ 🔍 לראות את הגודל החדש"),
+            ephemeral=True, delete_after=10)
+        await self.block.bot.render_news()
+
+
 class ConfirmLaunch(discord.ui.View):
     def __init__(self, block, engine):
         super().__init__(timeout=120)
@@ -943,6 +972,7 @@ class NewsBlock(discord.ui.View):
         super().__init__(timeout=None)
         self.bot = bot
         self.add_item(NewsAccountSelect(self))
+        self.add_item(NewsSideSelect(self))
 
     @property
     def data(self):
