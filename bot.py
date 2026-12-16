@@ -1125,7 +1125,7 @@ class UKModal(discord.ui.Modal):
                                          max_length=20)
         self.risk = discord.ui.TextInput(label="סיכון מקסימלי % מהיתרה / סולמות פתוחים מקס׳",
                                          default=f"{u['risk_pct']:g} / {u['max_open']}", max_length=20)
-        self.guard = discord.ui.TextInput(label="עיכוב מקסימלי שניות / פער מקסימלי $ מהמחיר שלו",
+        self.guard = discord.ui.TextInput(label="עיכוב מקס׳ שניות / פער מקס׳ $ מהמחיר שלו",
                                           default=f"{u['max_delay']:g} / {u['max_gap']:g}", max_length=20)
         self.mode = discord.ui.TextInput(label="סטופ אחרי TP 1-8 (כמו 🔒) / Runner", default=f"{u['sl_mode']} / {'כן' if u['runner'] else 'לא'}",
                                          max_length=20)
