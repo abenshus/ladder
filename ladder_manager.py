@@ -364,6 +364,8 @@ class LadderManager:
         self.requests = []      # work the Discord panel asks for, run on this thread at the next tick (see request)
         self.req_lock = threading.Lock()
         self.cmd_done = set()   # command orders (cmd_off_price / cmd_on_price) already acted on
+        self.ord_lookup_at = 0.0    # last REST lookup of unknown stream orders
+        self.ord_missing = {}       # order id -> first time REST didn't have it (stream ghosts, see _resolve_strategies)
 
     # ==================================================================
     # General helpers
@@ -547,9 +549,28 @@ class LadderManager:
         if need_pos:
             for r in self.api.get_all_positions().to_dict("records"):
                 self.strategy["p:" + str(r["id"])] = "" if self._is_manual(r["strategyId"]) else str(r["strategyId"])
-        if need_ord:
+        if need_ord and time.time() - self.ord_lookup_at >= 3:
+            # at most every 3 s: each lookup counts against the account's REST limit (429s hit the user's terminal too)
+            self.ord_lookup_at = time.time()
+            found = set()
             for r in self.api.get_all_orders().to_dict("records"):
+                found.add(str(r["id"]))
                 self.strategy["o:" + str(r["id"])] = "" if self._is_manual(r["strategyId"]) else str(r["strategyId"])
+            # an order the stream still holds but the server doesn't (a lost cancel/replace event) used to block
+            # every tick on the account for good - e.g. a Buy Limit 2000 "off" command was never seen (17/12).
+            now = time.time()
+            for oid in need_ord:
+                if oid in found:
+                    self.ord_missing.pop(oid, None)
+                    continue
+                first = self.ord_missing.setdefault(oid, now)
+                if now - first >= 5:
+                    log.warning(f"order {oid} is in the stream but not on the server - dropping it")
+                    with self.feed.lock:
+                        self.feed.orders.pop(oid, None)
+                    orders.pop(oid, None)
+                    self.ord_missing.pop(oid, None)
+            need_ord = [i for i in need_ord if i in orders]
         missing = [i for i in need_pos if "p:" + i not in self.strategy] + \
                   [i for i in need_ord if "o:" + i not in self.strategy]
         if missing:
